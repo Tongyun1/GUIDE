@@ -5,6 +5,7 @@
 </p>
 
 <p align="center">
+  <a href="https://arxiv.org/abs/2605.19457"><img src="https://img.shields.io/static/v1?label=arXiv&message=2605.19457&color=cd5842" alt="Paper"></a>
   <a href="#"><img src="https://img.shields.io/static/v1?label=conference&message=SIGIR%202026&color=cd5842" alt="Conference"></a>
   <a href="#"><img src="https://img.shields.io/static/v1?label=license&message=Apache%202.0&color=8ab708" alt="License"></a>
   <a href="#"><img src="https://img.shields.io/static/v1?label=python&message=3.8%2B&color=0e76b7" alt="Python"></a>
