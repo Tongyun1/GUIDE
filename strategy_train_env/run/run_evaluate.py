@@ -19,7 +19,7 @@ def setup_logger():
     now = datetime.datetime.now()
     log_dir = os.path.join(".", "log", now.strftime("%Y%m%d"))
     os.makedirs(log_dir, exist_ok=True)
-    log_file = os.path.join(log_dir, f"log_{now.strftime('%H%M%S')}_QGA.log")
+    log_file = os.path.join(log_dir, f"log_{now.strftime('%H%M%S')}_GUIDE.log")
     logger = logging.getLogger()
     logger.setLevel(logging.INFO)
     file_handler = logging.FileHandler(log_file, encoding='utf-8')

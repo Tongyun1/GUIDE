@@ -38,7 +38,6 @@ class EpisodeReplayBuffer(Dataset):
                 return val
 
         training_data["state"] = training_data["state"].apply(safe_literal_eval)
-        training_data["next_state"] = training_data["next_state"].apply(safe_literal_eval)
         training_data["next_state"] = training_data["state"].shift(-1)
         training_data.at[training_data.index[-1], 'next_state'] = training_data.at[0, 'state']
         self.trajectories = training_data

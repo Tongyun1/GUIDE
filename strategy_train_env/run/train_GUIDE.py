@@ -1,15 +1,11 @@
+import argparse
 import os
-import sys
 import pickle
-import numpy as np
+import sys
 import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, WeightedRandomSampler
-import argparse
-import csv
-from datetime import datetime
 
-# 添加项目根路径
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.chdir(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
 
@@ -21,45 +17,28 @@ from bidding_train_env.baseline.GUIDE.dt_baselines import DecisionTransformer, C
 def parse_args():
     parser = argparse.ArgumentParser(description="Train Decision Transformer with IDM and Critic")
 
-    # === 数据相关 ===
-    parser.add_argument('--data_path', type=str,
-                        default="data/trajectory/trajectory_data.csv",
-                        help="Path to trajectory CSV file")
-    parser.add_argument('--sparse_data', action='store_true', default=True,
-                        help="Whether to use sparse data mode (default: True)")
-    parser.add_argument('--state_dim', type=int, default=16,
-                        help="Dimension of state (default: 16)")
-    parser.add_argument('--act_dim', type=int, default=1,
-                        help="Dimension of action (default: 1)")
+    parser.add_argument('--data_path', type=str, default="data/trajectory/trajectory_data.csv")
+    parser.add_argument('--sparse_data', action='store_true', default=True)
+    parser.add_argument('--state_dim', type=int, default=16)
+    parser.add_argument('--act_dim', type=int, default=1)
 
-    # === 训练超参数 ===
-    parser.add_argument('--step_num', type=int, default=16000,
-                        help="Total training steps (default: 16000)")
-    parser.add_argument('--batch_size', type=int, default=128,
-                        help="Batch size (default: 128)")
-    parser.add_argument('--learning_rate', type=float, default=3e-4,
-                        help="Learning rate for critic and actor (default: 3e-4)")
-    parser.add_argument('--discount', type=float, default=0.99,
-                        help="Discount factor (gamma) (default: 0.99)")
-    parser.add_argument('--tau', type=float, default=0.005,
-                        help="Target network update rate (EMA) (default: 0.005)")
-    parser.add_argument('--alpha', type=float, default=1.0,
-                        help="Weight for Q loss in actor objective (default: 1.0)")
-    parser.add_argument('--detach_steps', type=int, default=500,
-                        help="Steps before joint training (IDM detached before this) (default: 500)")
+    parser.add_argument('--step_num', type=int, default=16000)
+    parser.add_argument('--batch_size', type=int, default=128)
+    parser.add_argument('--learning_rate', '--critic_lr', dest='critic_lr', type=float, default=3e-4)
+    parser.add_argument('--actor_lr', type=float, default=1e-5)
+    parser.add_argument('--idm_lr', type=float, default=1e-4)
+    parser.add_argument('--weight_decay', type=float, default=1e-4)
+    parser.add_argument('--warmup_steps', type=int, default=0)
+    parser.add_argument('--discount', type=float, default=0.99)
+    parser.add_argument('--tau', type=float, default=0.005)
+    parser.add_argument('--alpha', type=float, default=1.0)
+    parser.add_argument('--detach_steps', type=int, default=500)
 
-    # === 路径与保存 ===
-    parser.add_argument('--replay_buffer_path', type=str, default="./replay_buffer.pkl",
-                        help="Path to save/load replay buffer (default: saved_model/replay_buffer.pkl)")
-    parser.add_argument('--results_dir_base', type=str, default="results",
-                        help="Base directory for experiment results (default: results)")
-    parser.add_argument('--model_save_dir', type=str, default="saved_model/GUIDE",
-                        help="Directory to save final models and checkpoints")
+    parser.add_argument('--replay_buffer_path', type=str, default="./replay_buffer.pkl")
+    parser.add_argument('--results_dir_base', type=str, default="results")
+    parser.add_argument('--model_save_dir', type=str, default="saved_model/GUIDE")
 
-    # === 设备 ===
-    parser.add_argument('--device', type=str, default="auto",
-                        choices=["auto", "cpu", "cuda"],
-                        help="Device to use (default: auto -> cuda if available else cpu)")
+    parser.add_argument('--device', type=str, default="auto", choices=["auto", "cpu", "cuda"])
 
     return parser.parse_args()
 
@@ -67,14 +46,14 @@ def parse_args():
 def main():
     args = parse_args()
 
-    # 自动设置设备
     if args.device == "auto":
         device = 'cuda' if torch.cuda.is_available() else 'cpu'
     else:
         device = args.device
 
-    # === 1. Replay Buffer ===
-    os.makedirs(os.path.dirname(args.replay_buffer_path), exist_ok=True)
+    buffer_dir = os.path.dirname(args.replay_buffer_path)
+    if buffer_dir:
+        os.makedirs(buffer_dir, exist_ok=True)
     if os.path.exists(args.replay_buffer_path):
         with open(args.replay_buffer_path, "rb") as f:
             replay_buffer = pickle.load(f)
@@ -83,53 +62,60 @@ def main():
             state_dim=args.state_dim,
             act_dim=args.act_dim,
             data_path=args.data_path,
-            sparse_data=args.sparse_data
+            sparse_data=args.sparse_data,
         )
         with open(args.replay_buffer_path, "wb") as f:
             pickle.dump(replay_buffer, f)
 
+    os.makedirs(args.model_save_dir, exist_ok=True)
     save_normalize_dict(
         {"state_mean": replay_buffer.state_mean, "state_std": replay_buffer.state_std},
-        os.path.dirname(args.replay_buffer_path)
+        args.model_save_dir,
     )
     replay_buffer.scale = 50
 
-    # === 2. Model & Optimizer ===
     model = DecisionTransformer(
         state_dim=args.state_dim,
         act_dim=args.act_dim,
         state_mean=replay_buffer.state_mean,
         state_std=replay_buffer.state_std,
+        device=device,
+        learning_rate=args.actor_lr,
+        weight_decay=args.weight_decay,
     ).to(device)
 
     critic = Critic(args.state_dim, args.act_dim, hidden_dim=256).to(device)
     critic_target = Critic(args.state_dim, args.act_dim, hidden_dim=256).to(device)
     critic_target.load_state_dict(critic.state_dict())
 
-    critic_optimizer = torch.optim.Adam(critic.parameters(), lr=args.learning_rate)
-    actor_optimizer = torch.optim.AdamW(
-        model.parameters(),
-        lr=model.learning_rate,
-        weight_decay=model.weight_decay
-    )
+    dt_params = model.dt_parameters()
+    idm_params = model.idm_parameters()
 
-    # === 3. DataLoader ===
+    critic_optimizer = torch.optim.Adam(critic.parameters(), lr=args.critic_lr)
+    actor_optimizer = torch.optim.AdamW(dt_params, lr=args.actor_lr, weight_decay=args.weight_decay)
+    idm_optimizer = torch.optim.Adam(idm_params, lr=args.idm_lr)
+
+    actor_scheduler = None
+    if args.warmup_steps > 0:
+        actor_scheduler = torch.optim.lr_scheduler.LambdaLR(
+            actor_optimizer,
+            lr_lambda=lambda step: min((step + 1) / args.warmup_steps, 1.0),
+        )
+
     sampler = WeightedRandomSampler(
         weights=replay_buffer.p_sample,
         num_samples=args.step_num * args.batch_size,
-        replacement=True
+        replacement=True,
     )
     dataloader = DataLoader(replay_buffer, batch_size=args.batch_size, sampler=sampler)
 
-    # === 4. Training Loop ===
-    os.makedirs(args.model_save_dir, exist_ok=True)
     model.train()
 
     for i, batch in enumerate(dataloader):
         if i >= args.step_num:
             break
 
-        states, actions, rewards, dones, rtg, timesteps, attention_mask, ctg, score_to_go, costs = batch
+        states, actions, rewards, dones, rtg, timesteps, attention_mask, _, _, _ = batch
         states = states.to(device)
         actions = actions.to(device)
         rewards = rewards.to(device)
@@ -137,61 +123,74 @@ def main():
         rtg = rtg.to(device)
         timesteps = timesteps.to(device)
         attention_mask = attention_mask.to(device)
-        ctg = ctg.to(device)
-        score_to_go = score_to_go.to(device)
-        costs = costs.to(device)
 
-        _, action_preds, state_preds, _ = model.forward(
-            states, actions, rewards,
-            rtg[:, :-1], ctg[:, :-1], score_to_go[:, :-1],
-            timesteps, attention_mask=attention_mask
+        _, action_preds, state_preds = model.forward(
+            states, actions, rtg[:, :-1], timesteps, attention_mask=attention_mask
         )
 
-        # --- BC Loss & State Loss ---
         valid_mask = attention_mask.reshape(-1) > 0
         act_pred_vec = action_preds.reshape(-1, args.act_dim)[valid_mask]
         action_target_vec = actions.reshape(-1, args.act_dim)[valid_mask]
         bc_loss = F.mse_loss(act_pred_vec, action_target_vec)
 
-        state_pred_vec = state_preds.reshape(-1, state_preds.shape[2])[valid_mask]
-        state_target_vec = states.reshape(-1, states.shape[2])[valid_mask]
-        state_loss = F.mse_loss(state_pred_vec, state_target_vec)
+        transition_mask = (
+            (attention_mask[:, :-1] > 0) & (attention_mask[:, 1:] > 0) & (dones[:, :-1] == 0)
+        ).reshape(-1)
 
-        # --- IDM Loss ---
-        non_final_mask_idm = attention_mask[:, 1:].reshape(-1) > 0
-        state_cur_idm = states[:, :-1, :].reshape(-1, args.state_dim)[non_final_mask_idm]
-        state_pred_next_idm = state_preds[:, 1:, :].reshape(-1, args.state_dim)[non_final_mask_idm]
-        action_target_idm = actions[:, 1:, :].reshape(-1, args.act_dim)[non_final_mask_idm]
+        if transition_mask.any():
+            state_pred_next_vec = state_preds[:, :-1, :].reshape(-1, args.state_dim)[transition_mask]
+            state_next_target_vec = states[:, 1:, :].reshape(-1, args.state_dim)[transition_mask]
+            state_loss = F.mse_loss(state_pred_next_vec, state_next_target_vec)
+
+            state_cur_idm = states[:, :-1, :].reshape(-1, args.state_dim)[transition_mask]
+            action_target_idm = actions[:, :-1, :].reshape(-1, args.act_dim)[transition_mask]
+        else:
+            state_pred_next_vec = None
+            state_loss = state_preds.new_tensor(0.0)
 
         if i < args.detach_steps:
-            with torch.no_grad():
-                state_pred_next_detached = state_pred_next_idm.detach()
-            action_pred_idm = model.id_model(state_cur_idm, state_pred_next_detached)
-            idm_loss_predict = F.mse_loss(action_pred_idm, action_target_idm)
+            if state_pred_next_vec is not None:
+                action_pred_idm = model.id_model(state_cur_idm, state_pred_next_vec.detach())
+                idm_loss_predict = F.mse_loss(action_pred_idm, action_target_idm)
 
-            model.id_optimizer.zero_grad()
-            idm_loss_predict.backward()
-            torch.nn.utils.clip_grad_norm_(model.id_model.parameters(), 1.0)
-            model.id_optimizer.step()
+                idm_optimizer.zero_grad()
+                idm_loss_predict.backward()
+                torch.nn.utils.clip_grad_norm_(idm_params, 1.0)
+                idm_optimizer.step()
+            else:
+                idm_loss_predict = state_preds.new_tensor(0.0)
         else:
-            action_pred_idm = model.id_model(state_cur_idm, state_pred_next_idm)
-            idm_loss_predict = F.mse_loss(action_pred_idm, action_target_idm)
+            if state_pred_next_vec is not None:
+                action_pred_idm = model.id_model(state_cur_idm, state_pred_next_vec)
+                idm_loss_predict = F.mse_loss(action_pred_idm, action_target_idm)
+            else:
+                idm_loss_predict = state_preds.new_tensor(0.0)
 
-        # --- Critic Update ---
-        non_final_mask = attention_mask[:, :-1].reshape(-1) > 0
-        states_q = states[:, :-1, :].reshape(-1, args.state_dim)[non_final_mask]
-        actions_q = actions[:, :-1, :].reshape(-1, args.act_dim)[non_final_mask]
+        parts_s, parts_a, parts_y = [], [], []
+        if transition_mask.any():
+            states_nt = states[:, :-1, :].reshape(-1, args.state_dim)[transition_mask]
+            actions_nt = actions[:, :-1, :].reshape(-1, args.act_dim)[transition_mask]
+            s_next_nt = states[:, 1:, :].reshape(-1, args.state_dim)[transition_mask]
+            a_next_nt = action_preds[:, 1:, :].reshape(-1, args.act_dim)[transition_mask]
+            rewards_nt = rewards[:, :-1].reshape(-1, 1)[transition_mask]
+            with torch.no_grad():
+                target_q1, target_q2 = critic_target(s_next_nt, a_next_nt)
+                td_target_nt = rewards_nt + args.discount * torch.min(target_q1, target_q2)
+            parts_s.append(states_nt)
+            parts_a.append(actions_nt)
+            parts_y.append(td_target_nt)
+
+        term_mask = ((attention_mask > 0) & (dones == 1)).reshape(-1)
+        if term_mask.any():
+            parts_s.append(states.reshape(-1, args.state_dim)[term_mask])
+            parts_a.append(actions.reshape(-1, args.act_dim)[term_mask])
+            parts_y.append(rewards.reshape(-1, 1)[term_mask])
+
+        states_q = torch.cat(parts_s, dim=0)
+        actions_q = torch.cat(parts_a, dim=0)
+        td_target = torch.cat(parts_y, dim=0)
+
         current_q1, current_q2 = critic(states_q, actions_q)
-
-        s_next = states[:, 1:, :].reshape(-1, args.state_dim)[non_final_mask]
-        a_next = action_preds[:, 1:, :].reshape(-1, args.act_dim)[non_final_mask]
-        with torch.no_grad():
-            target_q1, target_q2 = critic_target(s_next, a_next)
-            target_q = torch.min(target_q1, target_q2)
-
-        reward_vec = rewards[:, :-1].reshape(-1, 1)[non_final_mask]
-        done_vec = dones[:, :-1].reshape(-1, 1)[non_final_mask]
-        td_target = reward_vec + args.discount * (1 - done_vec) * target_q
         critic_loss = F.mse_loss(current_q1, td_target) + F.mse_loss(current_q2, td_target)
 
         critic_optimizer.zero_grad()
@@ -199,51 +198,66 @@ def main():
         torch.nn.utils.clip_grad_norm_(critic.parameters(), 1.0)
         critic_optimizer.step()
 
-        # --- Actor Update ---
         states_all_valid = states.reshape(-1, args.state_dim)[valid_mask]
         act_pred_vec_full = action_preds.reshape(-1, args.act_dim)[valid_mask]
-        q1_new, q2_new = critic(states_all_valid, act_pred_vec_full)
-        actor_q_loss = -torch.mean(torch.min(q1_new, q2_new))
+        for param in critic.parameters():
+            param.requires_grad_(False)
+        try:
+            q1_new, q2_new = critic(states_all_valid, act_pred_vec_full)
+            actor_q_loss = -torch.mean(torch.min(q1_new, q2_new))
 
-        if i < args.detach_steps:
-            actor_loss = bc_loss + args.alpha * actor_q_loss + state_loss
-        else:
-            actor_loss = bc_loss + args.alpha * actor_q_loss + state_loss + idm_loss_predict
+            if i < args.detach_steps:
+                actor_loss = bc_loss + args.alpha * actor_q_loss + state_loss
+            else:
+                actor_loss = bc_loss + args.alpha * actor_q_loss + state_loss + idm_loss_predict
 
-        actor_optimizer.zero_grad()
-        actor_loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            actor_optimizer.zero_grad()
+            if i >= args.detach_steps:
+                idm_optimizer.zero_grad()
+            actor_loss.backward()
+        finally:
+            for param in critic.parameters():
+                param.requires_grad_(True)
+
+        torch.nn.utils.clip_grad_norm_(dt_params, 1.0)
         actor_optimizer.step()
+        if i >= args.detach_steps:
+            torch.nn.utils.clip_grad_norm_(idm_params, 1.0)
+            idm_optimizer.step()
 
-        # --- Target Network EMA ---
+        if actor_scheduler is not None:
+            actor_scheduler.step()
+
         for param, target_param in zip(critic.parameters(), critic_target.parameters()):
             target_param.data.copy_(args.tau * param.data + (1 - args.tau) * target_param.data)
 
-        # --- Optional: Print progress (optional, not saved) ---
-        if i % 1000 == 0:
-            print(f"Step {i}/{args.step_num} | "
-                  f"BC: {bc_loss.item():.4f}, "
-                  f"Actor Q: {actor_q_loss.item():.4f}, "
-                  f"Critic: {critic_loss.item():.4f}, "
-                  f"IDM: {idm_loss_predict.item():.4f}")
+        completed = i + 1
+        if completed == 1 or completed % 1000 == 0:
+            print(
+                f"Step {completed}/{args.step_num} | "
+                f"BC: {bc_loss.item():.4f}, "
+                f"State: {state_loss.item():.4f}, "
+                f"Actor Q: {actor_q_loss.item():.4f}, "
+                f"Critic: {critic_loss.item():.4f}, "
+                f"IDM: {idm_loss_predict.item():.4f}"
+            )
 
-        # --- Periodic Model Save (only models, no CSV) ---
-        if i % 1000 == 0 or i == args.step_num - 1:
-            ckpt_dir = os.path.join(args.model_save_dir, str(i))
+        if completed % 1000 == 0 or completed == args.step_num:
+            ckpt_dir = os.path.join(args.model_save_dir, str(completed))
             os.makedirs(ckpt_dir, exist_ok=True)
             model.save_net(ckpt_dir)
             critic.save_net(ckpt_dir)
             model.save_idm(ckpt_dir)
+            save_normalize_dict(
+                {"state_mean": replay_buffer.state_mean, "state_std": replay_buffer.state_std},
+                ckpt_dir,
+            )
 
-        if hasattr(model, 'scheduler'):
-            model.scheduler.step()
-
-    # Final save
     model.save_net(args.model_save_dir)
     critic.save_net(args.model_save_dir)
     model.save_idm(args.model_save_dir)
 
-    print(f"Training completed.")
+    print("Training completed.")
     print(f"Models saved in: {args.model_save_dir}")
 
 
